@@ -2,10 +2,9 @@
 export enum Category {
   Food = 'Food',
   Transport = 'Transport',
-  Study = 'Study',
-  Social = 'Social',
+  Rent = 'Rent',
   Entertainment = 'Entertainment',
-  Bills = 'Bills',
+  Utilities = 'Utilities',
   Other = 'Other'
 }
 
@@ -27,6 +26,7 @@ export interface SavingGoal {
   title: string;
   targetAmount: number;
   currentAmount: number;
+  manualContributions?: number;
   type: GoalType;
   durationMonths: number;
   deadline?: string;
@@ -47,14 +47,21 @@ export interface UserProfile {
   currency: string;
 }
 
+export interface IncomeEntry {
+  id: string;
+  amount: number;
+  source: string;
+  date: string;
+}
+
 export interface BudgetState {
   profile: UserProfile;
   expenses: Expense[];
   goals: SavingGoal[];
   streak: number;
   notifications: Notification[];
-  /** Extra income added (e.g. side gig, gift) — increases available spending */
-  extraIncome: number;
+  /** Extra income entries (e.g. side gig, gift) — increases available spending */
+  incomeEntries: IncomeEntry[];
 }
 
 export interface AIAdvice {

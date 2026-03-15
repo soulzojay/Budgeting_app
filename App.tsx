@@ -1,5 +1,6 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { 
   LayoutDashboard, 
   PlusCircle, 
@@ -20,8 +21,10 @@ import {
   Sparkles,
   ArrowRight,
   Pencil,
-  Banknote
+  Banknote,
+  LogOut
 } from 'lucide-react';
+import { getSession, logout as authLogout } from './auth';
 import { 
   PieChart, 
   Pie, 
@@ -29,9 +32,9 @@ import {
   ResponsiveContainer, 
   Tooltip
 } from 'recharts';
-import { storageService } from './services/storageService';
-import { getBudgetAdvice } from './services/aiService';
-import { BudgetState, Expense, Category, SavingGoal, AIAdvice, GoalType, Notification } from './types';
+import { apiClient } from './services/apiClient';
+import { getAiFinancialAnalysis } from './services/dashboardApi';
+import { BudgetState, Expense, Category, SavingGoal, AIAdvice, GoalType, Notification, IncomeEntry } from './types';
 
 const COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#ef4444', '#64748b'];
 
@@ -47,6 +50,118 @@ function generateId(): string {
   });
 }
 
+interface BackendProfile {
+  name: string;
+  monthly_income: number;
+}
+
+interface BackendIncome {
+  id: string | number;
+  source: string;
+  amount: number;
+  income_date: string;
+}
+
+interface BackendExpense {
+  id: string | number;
+  category: string;
+  description: string;
+  amount: number;
+  expense_date: string;
+}
+
+interface BackendSavingsGoal {
+  id: string | number;
+  title: string;
+  type: "Short-term" | "Long-term";
+  duration_months: number;
+  target_amount: number;
+  deadline: string;
+  current_saved: number;
+  manual_contributions: number;
+}
+
+interface BackendAiInsight {
+  spending_pattern_analysis: string;
+  financial_health_score: number;
+  goal_feasibility: string;
+  recommended_budget_model: string;
+  habit_warnings: string[];
+  improvement_suggestions: string[];
+  motivational_message: string;
+}
+
+const DEFAULT_CURRENCY = 'GH₵';
+
+function currentMonthKey(): string {
+  return new Date().toISOString().slice(0, 7);
+}
+
+function toIsoDate(value: Date): string {
+  return value.toISOString().slice(0, 10);
+}
+
+function addMonthsToTodayIso(months: number): string {
+  const date = new Date();
+  date.setMonth(date.getMonth() + months);
+  return toIsoDate(date);
+}
+
+function monthsUntil(deadline: string): number {
+  const now = new Date();
+  const end = new Date(deadline);
+  const months = (end.getFullYear() - now.getFullYear()) * 12 + (end.getMonth() - now.getMonth());
+  return Math.max(1, months);
+}
+
+function normalizeCategory(value: string): Category {
+  return Object.values(Category).includes(value as Category) ? (value as Category) : Category.Other;
+}
+
+function toUiGoal(goal: BackendSavingsGoal): SavingGoal {
+  const durationMonths = Number(goal.duration_months) || monthsUntil(goal.deadline);
+  return {
+    id: String(goal.id),
+    title: goal.title || 'Savings Goal',
+    targetAmount: Number(goal.target_amount),
+    currentAmount: Number(goal.current_saved),
+    manualContributions: Number(goal.manual_contributions || 0),
+    type: goal.type === "Long-term" ? GoalType.LongTerm : GoalType.ShortTerm,
+    durationMonths,
+    deadline: goal.deadline
+  };
+}
+
+function toUiAdvice(input: BackendAiInsight): AIAdvice {
+  const score = Number(input.financial_health_score) || 0;
+  const status: AIAdvice['status'] =
+    score >= 80 ? 'excellent' : score >= 60 ? 'good' : score >= 40 ? 'warning' : 'critical';
+  return {
+    status,
+    headline: `${input.recommended_budget_model} Plan`,
+    summary: `${input.spending_pattern_analysis} ${input.motivational_message}`.trim(),
+    tips: input.improvement_suggestions ?? [],
+    suggestedReductions: [],
+    isDebtWarning: input.goal_feasibility !== 'feasible',
+    achievabilityScore: score
+  };
+}
+
+function initialBudgetState(sessionName: string): BudgetState {
+  return {
+    profile: {
+      name: sessionName,
+      monthlyAllowance: 0,
+      currency: DEFAULT_CURRENCY
+    },
+    expenses: [],
+    goals: [],
+    streak: 0,
+    notifications: [],
+    incomeEntries: []
+  };
+}
+
 // --- Enhanced Helper Components ---
 
 const Card: React.FC<{ children: React.ReactNode; className?: string }> = ({ children, className = '' }) => (
@@ -59,10 +174,9 @@ const CategoryBadge: React.FC<{ category: Category }> = ({ category }) => {
   const styles: Record<string, string> = {
     [Category.Food]: 'bg-amber-100 text-amber-700',
     [Category.Transport]: 'bg-blue-100 text-blue-700',
-    [Category.Study]: 'bg-indigo-100 text-indigo-700',
-    [Category.Social]: 'bg-rose-100 text-rose-700',
+    [Category.Rent]: 'bg-indigo-100 text-indigo-700',
     [Category.Entertainment]: 'bg-purple-100 text-purple-700',
-    [Category.Bills]: 'bg-red-100 text-red-700',
+    [Category.Utilities]: 'bg-red-100 text-red-700',
     [Category.Other]: 'bg-slate-100 text-slate-700',
   };
   return (
@@ -117,22 +231,28 @@ const Modal: React.FC<{ isOpen: boolean; onClose: () => void; title: string; chi
 };
 
 export default function App() {
-  const [data, setData] = useState<BudgetState>(() => {
-    const loaded = storageService.loadData();
-    return { ...loaded, notifications: loaded.notifications || [] };
-  });
+  const navigate = useNavigate();
+  const session = getSession()!;
+  const month = useMemo(() => currentMonthKey(), []);
+  const [data, setData] = useState<BudgetState>(() => initialBudgetState(session.name));
+  const [isBootstrapping, setIsBootstrapping] = useState(true);
   const [activeTab, setActiveTab] = useState<'dash' | 'goals' | 'coach' | 'notifs'>('dash');
   const [isAddExpenseOpen, setIsAddExpenseOpen] = useState(false);
   const [isAddGoalOpen, setIsAddGoalOpen] = useState(false);
   const [isAddIncomeOpen, setIsAddIncomeOpen] = useState(false);
+  const [editingIncomeId, setEditingIncomeId] = useState<string | null>(null);
   const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
   const [customGoalAmounts, setCustomGoalAmounts] = useState<Record<string, string>>({});
   const [aiAdvice, setAiAdvice] = useState<AIAdvice | null>(null);
   const [isThinking, setIsThinking] = useState(false);
+  const [isSetBudgetOpen, setIsSetBudgetOpen] = useState(false);
+  const [isSetAvailableSpendingOpen, setIsSetAvailableSpendingOpen] = useState(false);
+  const showSetBudgetModal = data.profile.monthlyAllowance === 0 || isSetBudgetOpen;
 
   // Financial Stats
   const totalSpent = useMemo(() => data.expenses.reduce((sum, e) => sum + e.amount, 0), [data.expenses]);
-  const extraIncome = data.extraIncome ?? 0;
+  const incomeEntries = data.incomeEntries ?? [];
+  const extraIncome = useMemo(() => incomeEntries.reduce((sum, e) => sum + e.amount, 0), [incomeEntries]);
   const availableBudget = data.profile.monthlyAllowance + extraIncome;
   const isInDebt = totalSpent > availableBudget;
   const remaining = availableBudget - totalSpent;
@@ -148,10 +268,6 @@ export default function App() {
     return Object.entries(summary).map(([name, value]) => ({ name, value }));
   }, [data.expenses]);
 
-  useEffect(() => {
-    storageService.saveData(data);
-  }, [data]);
-
   const addNotification = (title: string, message: string, type: Notification['type']) => {
     const newNotif: Notification = {
       id: generateId(),
@@ -164,89 +280,283 @@ export default function App() {
     setData(prev => ({ ...prev, notifications: [newNotif, ...prev.notifications] }));
   };
 
-  const handleAddExpense = (e: React.FormEvent<HTMLFormElement>) => {
+  const refreshFromApi = React.useCallback(async () => {
+    const [profileRes, incomeRes, expenseRes, goalRes] = await Promise.all([
+      apiClient.get<BackendProfile>('/profile'),
+      apiClient.get<BackendIncome[]>('/income', { params: { month } }),
+      apiClient.get<BackendExpense[]>('/expenses', { params: { month } }),
+      apiClient.get<BackendSavingsGoal[]>('/savings-goal')
+    ]);
+
+    const profile = profileRes.data;
+    const incomes = incomeRes.data.map((entry) => ({
+      id: String(entry.id),
+      source: entry.source,
+      amount: Number(entry.amount),
+      date: entry.income_date
+    }));
+    const expenses = expenseRes.data.map((entry) => ({
+      id: String(entry.id),
+      category: normalizeCategory(entry.category),
+      description: entry.description || entry.category,
+      amount: Number(entry.amount),
+      date: entry.expense_date
+    }));
+    const goals = Array.isArray(goalRes.data) ? goalRes.data.map(toUiGoal) : [];
+
+    setData((prev) => ({
+      ...prev,
+      profile: {
+        ...prev.profile,
+        name: profile.name ?? session.name,
+        monthlyAllowance: Number(profile.monthly_income) || 0
+      },
+      incomeEntries: incomes,
+      expenses,
+      goals: goals
+    }));
+  }, [month, session.name]);
+
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        await refreshFromApi();
+      } catch {
+        if (mounted) {
+          addNotification('Sync failed', 'Could not load data from the server. Check backend connection.', 'alert');
+        }
+      } finally {
+        if (mounted) {
+          setIsBootstrapping(false);
+        }
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, [refreshFromApi]);
+
+  const handleAddExpense = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const formData = new FormData(e.currentTarget);
     const amount = Number(formData.get('amount'));
-    const newExpense: Expense = {
-      id: generateId(),
-      amount,
-      category: formData.get('category') as Category,
-      description: (formData.get('description') as string) || (formData.get('category') as string),
-      date: new Date().toISOString(),
-    };
-    
-    setData(prev => ({ ...prev, expenses: [newExpense, ...prev.expenses] }));
-    setIsAddExpenseOpen(false);
-
-    if (totalSpent + amount > data.profile.monthlyAllowance) {
-      addNotification('Limit Reached!', 'You just exceeded your monthly allowance. Take a breath and check the coach.', 'alert');
-    } else {
-      addNotification('Logged!', 'Expense successfully added to your stash.', 'success');
+    const category = formData.get('category') as Category;
+    const description = (formData.get('description') as string) || category;
+    try {
+      const response = await apiClient.post<BackendExpense>('/expenses', {
+        amount,
+        category,
+        description,
+        expenseDate: toIsoDate(new Date())
+      });
+      const newExpense: Expense = {
+        id: String(response.data.id),
+        amount: Number(response.data.amount),
+        category: normalizeCategory(response.data.category),
+        description: response.data.description || response.data.category,
+        date: response.data.expense_date
+      };
+      setData(prev => ({ ...prev, expenses: [newExpense, ...prev.expenses] }));
+      setIsAddExpenseOpen(false);
+      if (totalSpent + amount > data.profile.monthlyAllowance) {
+        addNotification('Limit Reached!', 'You just exceeded your monthly allowance. Take a breath and check the coach.', 'alert');
+      } else {
+        addNotification('Logged!', 'Expense successfully added to your budgeting records.', 'success');
+      }
+    } catch {
+      addNotification('Save failed', 'Could not add expense. Please try again.', 'alert');
     }
   };
 
-  const handleGoalSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleGoalSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const formData = new FormData(e.currentTarget);
-    const title = formData.get('title') as string;
-    const targetAmount = Number(formData.get('targetAmount'));
+    const title = String(formData.get('title') || '').trim();
     const type = formData.get('type') as GoalType;
+    const targetAmount = Number(formData.get('targetAmount'));
     const durationMonths = Number(formData.get('durationMonths'));
-
-    if (editingGoalId) {
-      setData(prev => ({
-        ...prev,
-        goals: prev.goals.map(g =>
-          g.id === editingGoalId
-            ? { ...g, title, targetAmount, type, durationMonths }
-            : g
-        ),
-      }));
+    if (!title || Number.isNaN(targetAmount) || Number.isNaN(durationMonths) || targetAmount <= 0 || durationMonths < 1) {
+      addNotification('Invalid goal', 'Please enter a valid target and duration.', 'alert');
+      return;
+    }
+    try {
+      const payload = {
+        title,
+        type,
+        targetAmount,
+        durationMonths,
+        deadline: addMonthsToTodayIso(durationMonths)
+      };
+      if (editingGoalId) {
+        await apiClient.put(`/savings-goal/${editingGoalId}`, payload);
+      } else {
+        await apiClient.post('/savings-goal', payload);
+      }
+      await refreshFromApi();
       setIsAddGoalOpen(false);
       setEditingGoalId(null);
-      addNotification('Goal Updated', `"${title}" has been updated.`, 'success');
-    } else {
-      const newGoal: SavingGoal = {
-        id: generateId(),
-        title,
-        targetAmount,
-        currentAmount: 0,
-        type,
-        durationMonths,
-      };
-      setData(prev => ({ ...prev, goals: [...prev.goals, newGoal] }));
-      setIsAddGoalOpen(false);
-      addNotification('Goal Unlocked', `Let's go! You're now saving for ${newGoal.title}.`, 'success');
+      addNotification(editingGoalId ? 'Goal Updated' : 'Goal Unlocked', 'Savings goal saved successfully.', 'success');
+    } catch {
+      addNotification('Save failed', 'Could not save your goal. Please try again.', 'alert');
+    }
+  };
+
+  const addManualGoalEntry = async (goalId: string, amount: number) => {
+    if (Number.isNaN(amount) || amount <= 0) {
+      addNotification('Invalid amount', 'Enter a manual amount greater than 0.', 'alert');
+      return;
+    }
+    try {
+      await apiClient.post(`/savings-goal/${goalId}/manual-entry`, {
+        amount,
+        note: `Manual contribution for goal ${goalId}`,
+        entryDate: toIsoDate(new Date())
+      });
+      await refreshFromApi();
+      setCustomGoalAmounts((prev) => ({ ...prev, [goalId]: '' }));
+      addNotification('Goal updated', `Manual entry of ${data.profile.currency}${amount.toLocaleString()} added.`, 'success');
+    } catch (error: any) {
+      const message = error?.response?.data?.error?.message || 'Could not add manual goal entry.';
+      addNotification('Save failed', message, 'alert');
     }
   };
 
   const askCoach = async () => {
     setIsThinking(true);
-    const advice = await getBudgetAdvice(data);
-    setAiAdvice(advice);
+    try {
+      const insight = await getAiFinancialAnalysis();
+      setAiAdvice(toUiAdvice(insight as BackendAiInsight));
+    } catch {
+      addNotification('AI unavailable', 'Could not generate AI insight right now.', 'alert');
+    }
     setIsThinking(false);
     setActiveTab('coach');
   };
 
-  const deleteExpense = (id: string) => {
-    setData(prev => ({
-      ...prev,
-      expenses: prev.expenses.filter(e => e.id !== id)
-    }));
+  const deleteExpense = async (id: string) => {
+    try {
+      await apiClient.delete(`/expenses/${id}`);
+      setData(prev => ({
+        ...prev,
+        expenses: prev.expenses.filter(e => e.id !== id)
+      }));
+    } catch {
+      addNotification('Delete failed', 'Could not remove expense entry.', 'alert');
+    }
   };
 
-  const handleAddIncome = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSetBudget = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const formData = new FormData(e.currentTarget);
+    const amount = Number(formData.get('monthlyAllowance'));
+    if (!Number.isNaN(amount) && amount >= 0) {
+      try {
+        const response = await apiClient.put<BackendProfile>('/profile', { monthlyIncome: amount });
+        setData(prev => ({
+          ...prev,
+          profile: { ...prev.profile, monthlyAllowance: Number(response.data.monthly_income) || 0 },
+        }));
+        setIsSetBudgetOpen(false);
+        addNotification('Budget set', `Your monthly budget is now ${data.profile.currency}${amount.toLocaleString()}.`, 'success');
+      } catch {
+        addNotification('Update failed', 'Could not update monthly budget.', 'alert');
+      }
+    }
+  };
+
+  const handleSetAvailableSpending = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const formData = new FormData(e.currentTarget);
+    const targetAvailable = Number(formData.get('availableSpending'));
+    if (Number.isNaN(targetAvailable) || targetAvailable < 0) {
+      addNotification('Invalid amount', 'Available spending must be 0 or more.', 'alert');
+      return;
+    }
+
+    const newMonthlyIncome = Math.max(0, targetAvailable - extraIncome);
+    try {
+      const response = await apiClient.put<BackendProfile>('/profile', { monthlyIncome: newMonthlyIncome });
+      setData(prev => ({
+        ...prev,
+        profile: { ...prev.profile, monthlyAllowance: Number(response.data.monthly_income) || 0 },
+      }));
+      setIsSetAvailableSpendingOpen(false);
+      addNotification(
+        'Available spending updated',
+        `Available spending is now ${data.profile.currency}${targetAvailable.toLocaleString()}.`,
+        'success'
+      );
+    } catch {
+      addNotification('Update failed', 'Could not update available spending.', 'alert');
+    }
+  };
+
+  const handleIncomeSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const formData = new FormData(e.currentTarget);
     const amount = Number(formData.get('amount'));
     const source = (formData.get('source') as string)?.trim() || 'Extra income';
-    setData(prev => ({ ...prev, extraIncome: (prev.extraIncome ?? 0) + amount }));
-    setIsAddIncomeOpen(false);
-    addNotification('Income added', `${data.profile.currency}${amount.toLocaleString()} from ${source} added to your available spending.`, 'success');
+    try {
+      if (editingIncomeId) {
+        const response = await apiClient.put<BackendIncome>(`/income/${editingIncomeId}`, {
+          amount,
+          source
+        });
+        const updated: IncomeEntry = {
+          id: String(response.data.id),
+          amount: Number(response.data.amount),
+          source: response.data.source,
+          date: response.data.income_date
+        };
+        setData(prev => ({
+          ...prev,
+          incomeEntries: prev.incomeEntries.map(entry =>
+            entry.id === editingIncomeId ? updated : entry
+          ),
+        }));
+        setEditingIncomeId(null);
+        setIsAddIncomeOpen(false);
+        addNotification('Income updated', `${data.profile.currency}${amount.toLocaleString()} from ${source} updated.`, 'success');
+      } else {
+        const response = await apiClient.post<BackendIncome>('/income', {
+          amount,
+          source,
+          incomeDate: toIsoDate(new Date())
+        });
+        const newEntry: IncomeEntry = {
+          id: String(response.data.id),
+          amount: Number(response.data.amount),
+          source: response.data.source,
+          date: response.data.income_date
+        };
+        setData(prev => ({ ...prev, incomeEntries: [newEntry, ...(prev.incomeEntries ?? [])] }));
+        setIsAddIncomeOpen(false);
+        addNotification('Income added', `${data.profile.currency}${amount.toLocaleString()} from ${source} added to your available spending.`, 'success');
+      }
+    } catch {
+      addNotification('Save failed', 'Could not save income entry.', 'alert');
+    }
+  };
+
+  const deleteIncome = async (id: string) => {
+    try {
+      await apiClient.delete(`/income/${id}`);
+      setData(prev => ({ ...prev, incomeEntries: (prev.incomeEntries ?? []).filter(e => e.id !== id) }));
+    } catch {
+      addNotification('Delete failed', 'Could not remove income entry.', 'alert');
+    }
   };
 
   const unreadCount = data.notifications.filter(n => !n.read).length;
+
+  if (isBootstrapping) {
+    return (
+      <div className="min-h-screen flex items-center justify-center text-slate-500 font-bold">
+        Syncing your budget data...
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen pb-32 max-w-2xl mx-auto px-6 pt-10">
@@ -254,10 +564,10 @@ export default function App() {
       {/* Header */}
       <header className="flex justify-between items-center mb-10">
         <div>
-          <h1 className="text-3xl font-[900] text-slate-900 tracking-tight leading-tight">Stash</h1>
-          <p className="text-slate-500 font-bold text-sm">Welcome back, {data.profile.name.split(' ')[0]}</p>
+          <h1 className="text-3xl font-[900] text-slate-900 tracking-tight leading-tight">Budgeting</h1>
+          <p className="text-slate-500 font-bold text-sm">Welcome back, {session.name.split(' ')[0]}</p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
           <button 
             onClick={() => {
               setActiveTab('notifs');
@@ -270,10 +580,20 @@ export default function App() {
               <span className="absolute top-3 right-3 w-3 h-3 bg-rose-500 rounded-full border-2 border-white" />
             )}
           </button>
-          <div className="flex items-center gap-2 bg-amber-100 text-amber-700 px-5 py-3 rounded-3xl border border-amber-200 shadow-sm">
+          <div className="flex items-center gap-2 bg-amber-100 text-amber-700 px-4 py-2.5 sm:px-5 sm:py-3 rounded-3xl border border-amber-200 shadow-sm">
             <Trophy size={20} />
             <span className="font-extrabold text-sm">{data.streak} Days</span>
           </div>
+          <button
+            onClick={() => {
+              authLogout();
+              navigate('/login', { replace: true });
+            }}
+            className="p-4 bg-white rounded-3xl text-slate-400 hover:text-rose-600 shadow-sm border border-slate-100 transition-all active:scale-95"
+            title="Log out"
+          >
+            <LogOut size={22} />
+          </button>
         </div>
       </header>
 
@@ -290,17 +610,41 @@ export default function App() {
                   <div className="bg-white/20 px-4 py-1.5 rounded-full text-[10px] font-black uppercase tracking-[0.2em] mb-4">
                     {isInDebt ? 'Account Deficit' : 'Available Spending'}
                   </div>
-                  <h2 className="text-6xl font-[900] mb-8 tracking-tighter">
+                  <button
+                    type="button"
+                    onClick={() => setIsSetAvailableSpendingOpen(true)}
+                    className="text-6xl font-[900] mb-8 tracking-tighter hover:opacity-85 transition-opacity"
+                    title="Edit available spending"
+                  >
                     {data.profile.currency} {Math.abs(remaining).toLocaleString()}
-                  </h2>
+                  </button>
                   
                   <div className="w-full space-y-4">
                     <div className="flex justify-between items-end text-xs font-bold uppercase tracking-widest text-white/60">
                       <span>Budget</span>
-                      <span className="text-white">{data.profile.currency} {availableBudget.toLocaleString()}</span>
+                      <button
+                        type="button"
+                        onClick={() => setIsSetBudgetOpen(true)}
+                        className="text-white hover:underline focus:underline"
+                      >
+                        {data.profile.currency} {availableBudget.toLocaleString()}
+                      </button>
                     </div>
-                    {extraIncome > 0 && (
-                      <p className="text-[10px] font-bold text-white/70 uppercase tracking-wider">Includes {data.profile.currency}{extraIncome.toLocaleString()} extra income</p>
+                    {incomeEntries.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-[10px] font-bold text-white/70 uppercase tracking-wider">Extra income ({data.profile.currency}{extraIncome.toLocaleString()})</p>
+                        <ul className="space-y-1.5 max-h-24 overflow-y-auto">
+                          {incomeEntries.map((entry) => (
+                            <li key={entry.id} className="flex items-center justify-between gap-2 text-white/90 text-[11px] font-bold bg-white/10 rounded-xl px-3 py-2">
+                              <span>{entry.source}: {data.profile.currency}{entry.amount.toLocaleString()}</span>
+                              <span className="flex items-center gap-1 shrink-0">
+                                <button type="button" onClick={() => { setEditingIncomeId(entry.id); setIsAddIncomeOpen(true); }} className="p-1.5 rounded-lg hover:bg-white/20" title="Edit">Edit</button>
+                                <button type="button" onClick={() => deleteIncome(entry.id)} className="p-1.5 rounded-lg hover:bg-rose-400/50 text-white" title="Remove">×</button>
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     )}
                     <div className="h-5 w-full bg-black/10 rounded-full overflow-hidden p-1">
                       <div 
@@ -394,7 +738,7 @@ export default function App() {
                   {data.expenses.length === 0 ? (
                     <div className="flex flex-col items-center justify-center h-32 text-slate-300">
                       <Wallet size={32} className="mb-2 opacity-20" />
-                      <p className="text-xs font-bold uppercase tracking-widest">Clear stash</p>
+                      <p className="text-xs font-bold uppercase tracking-widest">Clear budgeting</p>
                     </div>
                   ) : data.expenses.slice(0, 10).map(exp => (
                     <div key={exp.id} className="flex items-center justify-between group">
@@ -475,6 +819,9 @@ export default function App() {
                         <div>
                           <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Current Progress</p>
                           <span className="text-3xl font-black text-emerald-600">{data.profile.currency}{goal.currentAmount.toLocaleString()}</span>
+                          <p className="text-[11px] font-bold text-slate-400 mt-1">
+                            Manual entries: {data.profile.currency}{(goal.manualContributions ?? 0).toLocaleString()}
+                          </p>
                         </div>
                         <span className="text-xl font-black text-slate-800 bg-slate-100 px-4 py-1.5 rounded-2xl">{Math.round((goal.currentAmount / goal.targetAmount) * 100)}%</span>
                       </div>
@@ -485,16 +832,14 @@ export default function App() {
 
                     <div className="mt-8 space-y-3">
                       <div className="flex gap-3">
-                        {[500, 1000].map(val => (
-                          <button 
-                            key={val}
-                            onClick={() => setData(prev => ({
-                              ...prev,
-                              goals: prev.goals.map(g => g.id === goal.id ? { ...g, currentAmount: g.currentAmount + val } : g)
-                            }))}
+                        {[50, 100].map((value) => (
+                          <button
+                            key={value}
+                            type="button"
+                            onClick={() => addManualGoalEntry(goal.id, value)}
                             className="flex-1 py-4 rounded-2xl bg-white border border-slate-200 text-xs font-black text-slate-600 hover:bg-emerald-600 hover:text-white hover:border-emerald-600 transition-all active:scale-95 shadow-sm"
                           >
-                            ADD {data.profile.currency}{val}
+                            ADD {data.profile.currency}{value}
                           </button>
                         ))}
                       </div>
@@ -504,28 +849,24 @@ export default function App() {
                           type="number"
                           min="0"
                           step="1"
-                          placeholder="Custom amount"
+                          placeholder="Custom manual amount"
                           value={customGoalAmounts[goal.id] ?? ''}
-                          onChange={e => setCustomGoalAmounts(prev => ({ ...prev, [goal.id]: e.target.value }))}
+                          onChange={(e) => setCustomGoalAmounts((prev) => ({ ...prev, [goal.id]: e.target.value }))}
                           className="flex-1 py-3.5 px-4 rounded-2xl border-2 border-slate-100 bg-slate-50 font-black text-slate-800 placeholder:text-slate-300 focus:border-emerald-500 focus:bg-white outline-none text-sm"
                         />
                         <button
                           type="button"
-                          onClick={() => {
-                            const val = Number(customGoalAmounts[goal.id]);
-                            if (!Number.isNaN(val) && val > 0) {
-                              setData(prev => ({
-                                ...prev,
-                                goals: prev.goals.map(g => g.id === goal.id ? { ...g, currentAmount: g.currentAmount + val } : g)
-                              }));
-                              setCustomGoalAmounts(prev => ({ ...prev, [goal.id]: '' }));
-                            }
-                          }}
+                          onClick={() => addManualGoalEntry(goal.id, Number(customGoalAmounts[goal.id]))}
                           disabled={!customGoalAmounts[goal.id] || Number(customGoalAmounts[goal.id]) <= 0}
                           className="py-3.5 px-5 rounded-2xl bg-emerald-600 text-white text-xs font-black hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed transition-all active:scale-95 shrink-0"
                         >
                           Add
                         </button>
+                      </div>
+                      <div className="rounded-2xl bg-slate-50 border border-slate-100 p-4">
+                        <p className="text-xs font-bold text-slate-500">
+                          Progress updates automatically from net savings (income minus expenses) and manual entries.
+                        </p>
                       </div>
                     </div>
                   </div>
@@ -553,7 +894,7 @@ export default function App() {
                    <div className="w-24 h-24 border-8 border-slate-100 border-t-indigo-600 rounded-full animate-spin" />
                    <Sparkles className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 text-indigo-400 animate-pulse" size={28} />
                 </div>
-                <h3 className="text-2xl font-black text-slate-800 mb-2">Analyzing your Stash...</h3>
+                <h3 className="text-2xl font-black text-slate-800 mb-2">Analyzing your budgeting...</h3>
                 <p className="text-slate-400 font-bold text-sm animate-pulse uppercase tracking-[0.2em]">Running Financial Simulations</p>
               </div>
             ) : !aiAdvice ? (
@@ -650,6 +991,79 @@ export default function App() {
         )}
       </main>
 
+      {/* Set / Edit budget modal — required when monthly allowance is 0 */}
+      <Modal
+        isOpen={showSetBudgetModal}
+        onClose={data.profile.monthlyAllowance === 0 ? () => {} : () => setIsSetBudgetOpen(false)}
+        title={data.profile.monthlyAllowance === 0 ? 'Set your monthly budget' : 'Edit budget'}
+      >
+        <form onSubmit={handleSetBudget} className="space-y-6">
+          <div>
+            <label className="block text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] mb-3 px-1">
+              Monthly budget ({data.profile.currency})
+            </label>
+            <div className="relative">
+              <span className="absolute left-6 top-1/2 -translate-y-1/2 font-black text-2xl text-slate-300">{data.profile.currency}</span>
+              <input
+                name="monthlyAllowance"
+                type="number"
+                min="0"
+                step="1"
+                required
+                defaultValue={data.profile.monthlyAllowance || ''}
+                className="w-full pl-24 pr-8 py-6 bg-slate-50 border-2 border-slate-100 rounded-[2rem] focus:border-indigo-600 focus:bg-white font-black text-3xl text-slate-800 outline-none"
+                placeholder="0"
+                inputMode="numeric"
+              />
+            </div>
+            <p className="text-slate-500 text-xs font-bold mt-2 px-1">Your total available spending for the month.</p>
+          </div>
+          <button
+            type="submit"
+            className="w-full py-6 bg-indigo-600 text-white font-black text-lg rounded-[2rem] shadow-[0_20px_40px_rgba(79,70,229,0.3)] active:scale-95 transition-all"
+          >
+            {data.profile.monthlyAllowance === 0 ? 'Set budget' : 'Save'}
+          </button>
+        </form>
+      </Modal>
+
+      <Modal
+        isOpen={isSetAvailableSpendingOpen}
+        onClose={() => setIsSetAvailableSpendingOpen(false)}
+        title="Edit available spending"
+      >
+        <form onSubmit={handleSetAvailableSpending} className="space-y-6">
+          <div>
+            <label className="block text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] mb-3 px-1">
+              Available spending ({data.profile.currency})
+            </label>
+            <div className="relative">
+              <span className="absolute left-6 top-1/2 -translate-y-1/2 font-black text-2xl text-slate-300">{data.profile.currency}</span>
+              <input
+                name="availableSpending"
+                type="number"
+                min="0"
+                step="1"
+                required
+                defaultValue={availableBudget}
+                className="w-full pl-24 pr-8 py-6 bg-slate-50 border-2 border-slate-100 rounded-[2rem] focus:border-indigo-600 focus:bg-white font-black text-3xl text-slate-800 outline-none"
+                placeholder="0"
+                inputMode="numeric"
+              />
+            </div>
+            <p className="text-slate-500 text-xs font-bold mt-2 px-1">
+              This updates base monthly budget while preserving existing income entries.
+            </p>
+          </div>
+          <button
+            type="submit"
+            className="w-full py-6 bg-indigo-600 text-white font-black text-lg rounded-[2rem] shadow-[0_20px_40px_rgba(79,70,229,0.3)] active:scale-95 transition-all"
+          >
+            Save
+          </button>
+        </form>
+      </Modal>
+
       {/* Modern Floating Modals */}
       <Modal isOpen={isAddExpenseOpen} onClose={() => setIsAddExpenseOpen(false)} title="Log Transaction">
         <form 
@@ -706,7 +1120,7 @@ export default function App() {
             className="w-full py-6 bg-indigo-600 text-white font-black text-lg rounded-[2rem] shadow-[0_20px_40px_rgba(79,70,229,0.3)] active:scale-95 transition-all touch-manipulation"
             style={{ touchAction: 'manipulation', WebkitTapHighlightColor: 'transparent' }}
           >
-            Add to Stash
+            Add to Budgeting
           </button>
         </form>
       </Modal>
@@ -751,50 +1165,60 @@ export default function App() {
         </form>
       </Modal>
 
-      <Modal isOpen={isAddIncomeOpen} onClose={() => setIsAddIncomeOpen(false)} title="Add income">
-        <form 
+      <Modal isOpen={isAddIncomeOpen} onClose={() => { setIsAddIncomeOpen(false); setEditingIncomeId(null); }} title={editingIncomeId ? 'Edit income' : 'Add income'}>
+        <form
+          key={editingIncomeId ?? 'new'}
           onSubmit={(e) => {
             e.preventDefault();
-            handleAddIncome(e);
-          }} 
+            handleIncomeSubmit(e);
+          }}
           className="space-y-6"
           noValidate
         >
-          <div>
-            <label className="block text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] mb-3 px-1">Amount</label>
-            <div className="relative group">
-              <span className="absolute left-6 top-1/2 -translate-y-1/2 font-black text-3xl text-slate-300 transition-colors group-focus-within:text-emerald-600">{data.profile.currency}</span>
-              <input 
-                name="amount" 
-                type="number" 
-                step="0.01" 
-                min="0.01" 
-                required 
-                autoFocus 
-                className="w-full pl-24 pr-8 py-8 bg-slate-50 border-2 border-slate-100 rounded-[2rem] focus:border-emerald-600 focus:bg-white transition-all font-black text-4xl text-slate-800 outline-none" 
-                placeholder="0.00"
-                inputMode="decimal"
-                style={{ touchAction: 'manipulation' }}
-              />
-            </div>
-          </div>
-          <div>
-            <label className="block text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] mb-3 px-1">Source (optional)</label>
-            <input 
-              name="source" 
-              type="text" 
-              className="w-full px-8 py-5 bg-slate-50 border-2 border-slate-100 rounded-2xl focus:border-emerald-600 focus:bg-white font-bold outline-none" 
-              placeholder="Side gig, gift, refund..."
-              style={{ touchAction: 'manipulation' }}
-            />
-          </div>
-          <button 
-            type="submit" 
-            className="w-full py-6 bg-emerald-600 text-white font-black text-lg rounded-[2rem] shadow-[0_20px_40px_rgba(5,150,105,0.3)] active:scale-95 transition-all touch-manipulation"
-            style={{ touchAction: 'manipulation', WebkitTapHighlightColor: 'transparent' }}
-          >
-            Add to available spending
-          </button>
+          {(() => {
+            const entryToEdit = editingIncomeId ? incomeEntries.find(e => e.id === editingIncomeId) : null;
+            return (
+              <>
+                <div>
+                  <label className="block text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] mb-3 px-1">Amount</label>
+                  <div className="relative group">
+                    <span className="absolute left-6 top-1/2 -translate-y-1/2 font-black text-3xl text-slate-300 transition-colors group-focus-within:text-emerald-600">{data.profile.currency}</span>
+                    <input
+                      name="amount"
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      required
+                      autoFocus
+                      defaultValue={entryToEdit?.amount ?? ''}
+                      className="w-full pl-24 pr-8 py-8 bg-slate-50 border-2 border-slate-100 rounded-[2rem] focus:border-emerald-600 focus:bg-white transition-all font-black text-4xl text-slate-800 outline-none"
+                      placeholder="0.00"
+                      inputMode="decimal"
+                      style={{ touchAction: 'manipulation' }}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] mb-3 px-1">Source (optional)</label>
+                  <input
+                    name="source"
+                    type="text"
+                    defaultValue={entryToEdit?.source ?? ''}
+                    className="w-full px-8 py-5 bg-slate-50 border-2 border-slate-100 rounded-2xl focus:border-emerald-600 focus:bg-white font-bold outline-none"
+                    placeholder="Side gig, gift, refund..."
+                    style={{ touchAction: 'manipulation' }}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="w-full py-6 bg-emerald-600 text-white font-black text-lg rounded-[2rem] shadow-[0_20px_40px_rgba(5,150,105,0.3)] active:scale-95 transition-all touch-manipulation"
+                  style={{ touchAction: 'manipulation', WebkitTapHighlightColor: 'transparent' }}
+                >
+                  {editingIncomeId ? 'Save changes' : 'Add to available spending'}
+                </button>
+              </>
+            );
+          })()}
         </form>
       </Modal>
 
